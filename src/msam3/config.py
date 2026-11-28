@@ -220,6 +220,7 @@ class BuildingPostprocessConfig(StrictModel):
     min_building_neighbors: Annotated[int, Field(ge=4, le=48)] = 8
     max_roof_slope_degrees: Annotated[float, Field(gt=0, lt=90)] = 65.0
     terrain_radius_m: Positive = 12.0
+    roof_gap_radius_m: Positive = 8.0
 
 
 class GroundPostprocessConfig(StrictModel):

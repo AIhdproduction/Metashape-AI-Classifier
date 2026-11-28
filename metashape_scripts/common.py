@@ -4,6 +4,7 @@ import csv
 import hashlib
 import json
 import logging
+import math
 import re
 import sys
 import time
@@ -106,15 +107,59 @@ def camera_record(camera, project):
     }
 
 
-def source_signature(chunk, cameras):
-    value = {
+def _source_state(chunk, cameras):
+    return {
         "point_cloud_key": chunk.point_cloud.key,
         "point_count": chunk.point_cloud.point_count,
         "transform": matrix_values(chunk.transform.matrix),
         "crs": chunk.crs.wkt if chunk.crs else None,
         "cameras": cameras,
     }
+
+
+def _source_checksum(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def source_signature(chunk, cameras):
+    return _source_checksum(_source_state(chunk, cameras))
+
+
+def source_signature_matches(chunk, metadata, exported_cameras, current_cameras):
+    current = _source_state(chunk, current_cameras)
+    expected = metadata["source_signature"]
+    if _source_checksum(current) == expected:
+        return True
+
+    # Separate Metashape processes can reconstruct the same camera matrix
+    # with different last bits. Verify the recorded snapshot before comparing it.
+    original = {
+        "point_cloud_key": metadata["point_cloud_key"],
+        "point_count": metadata["point_count"],
+        "transform": metadata["transform"],
+        "crs": metadata["crs_wkt"],
+        "cameras": [
+            {k: v for k, v in camera.items() if k != "depth_map"} for camera in exported_cameras
+        ],
+    }
+    if _source_checksum(original) != expected:
+        return False
+    before, after = original.pop("cameras"), current.pop("cameras")
+    if original != current or len(before) != len(after):
+        return False
+    for saved, active in zip(before, after):
+        a = saved.copy()
+        b = active.copy()
+        saved_matrix, active_matrix = a.pop("transform"), b.pop("transform")
+        if a != b or not all(
+            math.isclose(
+                saved_matrix[row][column], active_matrix[row][column], rel_tol=0, abs_tol=1e-12
+            )
+            for row in range(4)
+            for column in range(4)
+        ):
+            return False
+    return True
 
 
 def safe_name(label):

@@ -52,6 +52,41 @@ def test_embedded_legend_writes_color_column(tmp_path, monkeypatch):
     ] == "name;code;color;prompts"
 
 
+def test_metashape_signature_accepts_camera_roundoff_only(monkeypatch):
+    monkeypatch.setitem(sys.modules, "Metashape", types.ModuleType("Metashape"))
+    script = Path(__file__).parents[1] / "metashape_scripts" / "common.py"
+    spec = importlib.util.spec_from_file_location("test_metashape_signature", script)
+    assert spec and spec.loader
+    common = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(common)
+    monkeypatch.setattr(common, "matrix_values", lambda matrix: matrix)
+
+    identity = np.eye(4).tolist()
+    chunk = types.SimpleNamespace(
+        point_cloud=types.SimpleNamespace(key=0, point_count=10),
+        transform=types.SimpleNamespace(matrix=identity),
+        crs=types.SimpleNamespace(wkt="CRS"),
+    )
+    original = {"key": 1, "image_path": "source.jpg", "transform": identity}
+    metadata = {
+        "point_cloud_key": 0,
+        "point_count": 10,
+        "transform": identity,
+        "crs_wkt": "CRS",
+        "source_signature": common.source_signature(chunk, [original]),
+    }
+    exported = [{**original, "depth_map": {"path": "depth.tif"}}]
+    current = {**original, "transform": [row.copy() for row in identity]}
+    current["transform"][0][0] -= 4e-16
+
+    assert common.source_signature_matches(chunk, metadata, exported, [current])
+    assert not common.source_signature_matches(
+        chunk, metadata, exported, [{**current, "image_path": "different.jpg"}]
+    )
+    current["transform"][0][3] += 0.01
+    assert not common.source_signature_matches(chunk, metadata, exported, [current])
+
+
 def test_metashape_ground_assist_only_reclassifies_created_and_unclassified(tmp_path, monkeypatch):
     metashape = types.ModuleType("Metashape")
     metashape.PointClass = types.SimpleNamespace(Created=0, Unclassified=1)
@@ -212,6 +247,17 @@ def test_representative_class_mask_reads_only_requested_indices(tmp_path):
     assert labels.tolist() == [2, 3, 2]
     assert colors.tolist() == [[20, 21, 22], [30, 31, 32], [60, 61, 62]]
     assert normals is None
+    for name, values in (
+        ("normal x", np.arange(6)),
+        ("normal y", np.zeros(6)),
+        ("normal z", np.ones(6)),
+    ):
+        cloud.add_extra_dim(laspy.ExtraBytesParams(name=name, type=np.float32))
+        cloud[name] = values
+    cloud.write(path)
+    labels, _, normals = representative_attributes(path, None, 2, include_normals=True)
+    np.testing.assert_array_equal(labels, [1, 2, 3, 2, 1, 2])
+    np.testing.assert_array_equal(normals[:, 0], np.arange(6))
 
 
 def test_block_covering_entire_image_not_culled():

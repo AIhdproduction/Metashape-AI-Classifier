@@ -59,6 +59,7 @@
     "prepare": "not completed",
     "export": "not completed",
     "classify": "not completed",
+    "filter": "not completed",
     "import": "not completed",
     "complete": "done",
     "cancelled": "cancelled",
@@ -127,6 +128,7 @@
     "title": "Project workflow",
     "waiting": "Waiting",
     "active": "Running",
+    "paused": "Waiting for the next chunk",
     "done": "Done",
     "error": "Error",
     "cancelled": "Cancelled",
@@ -140,6 +142,7 @@
     "prepare": "Preparation",
     "export": "Export from Metashape",
     "classify": "Segmentation and voting",
+    "filter": "Filtering and applying classes",
     "import": "Import and LAS"
   },
   "running": {
@@ -147,13 +150,24 @@
     "prepare": "Checking settings and model",
     "export": "Metashape is exporting the point cloud and cameras",
     "classify": "Classifying the camera images",
-    "import": "Metashape is importing the classified point cloud",
+    "filter": "Post-processing the point cloud",
+    "import": "Importing and writing LAS",
     "keep_open": "Please keep Metashape open.",
     "loading": "Checking the geometry and loading the model …",
     "first": "The model is working on the first of {total} images …",
-    "finishing": "All images are done. Computing post-filter and LAS …",
+    "finishing": "All camera images have been processed.",
     "images": "Image {done} of {total}: {name}",
-    "remaining": "Images: approx. {time} left"
+    "remaining": "Images: approx. {time} left",
+    "step_elapsed": "Elapsed {time}",
+    "step_remaining": "Approx. {time} left",
+    "work": {
+      "filtering": "Checking and filtering point classes.",
+      "apply": "Applying the classes to the full point cloud.",
+      "write": "Writing the intermediate LAS file.",
+      "verify": "Checking the classification data for import.",
+      "importing": "Metashape is importing the classified point cloud.",
+      "final_las": "Writing and verifying the final LAS file."
+    }
   },
   "cancel": {
     "requested": "Cancellation is already in progress.",

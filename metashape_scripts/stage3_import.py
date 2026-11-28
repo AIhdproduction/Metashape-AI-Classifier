@@ -14,7 +14,7 @@ from metashape_scripts.common import (
     open_document,
     run_guarded,
     safe_name,
-    source_signature,
+    source_signature_matches,
     write_json,
     write_legends,
 )
@@ -59,7 +59,7 @@ def main(job, document=None, progress=None):
         camera_data = json.loads((directory / "cameras.json").read_text(encoding="utf-8"))
         camera_keys = {item["key"] for item in camera_data}
         current = [camera_record(c, job["project"]) for c in chunk.cameras if c.key in camera_keys]
-        if source_signature(chunk, current) != metadata["source_signature"]:
+        if not source_signature_matches(chunk, metadata, camera_data, current):
             raise RuntimeError("Chunk geometry or calibration changed since export; rerun stage 1")
         expected = {int(k): int(v) for k, v in entry["counts"].items() if v}
         if any(code >= 128 for code in expected):

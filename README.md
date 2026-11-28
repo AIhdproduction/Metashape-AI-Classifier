@@ -120,35 +120,43 @@ py -3.12 -m venv .venv
 Take **FlurSeg** for normal production runs. Take **SAM 3** when you need a class that FlurSeg
 does not have, or when accuracy on small objects matters more than time.
 
-### Latest Metashape benchmark (27 November 2026)
+### Latest Metashape run comparison (28 November 2026)
 
-Both models processed the same **462 photos** (5280 × 3956) and **74,913,474 points**
-(60,829,352 voting points) on an **NVIDIA RTX 4090**. All photos were processed fresh.
-FlurSeg used the 4,000-pixel profile, FP16 and batches of four windows. SAM 3 used 75% image
-scale, BF16 and batches of eight prompts (78 prompts across 18 classes).
+Both models classified **462 photos** (5280 × 3956) and **74,913,474 points** on an
+**NVIDIA RTX 4090**. FlurSeg ran at 4,000 pixels with FP16 and batches of four windows.
+SAM 3 ran at 75% image scale with BF16 and batches of eight prompts.
 
 | Step | FlurSeg v1 | SAM 3 |
 |---|---:|---:|
 | Preparation | 00:00:02 | 00:00:02 |
-| Metashape export | 00:03:48 | 00:03:46 |
-| Classification stage (including voting and post-filter) | 00:39:40 | 03:21:22 |
-| ↳ Image segmentation and mask preparation | 00:22:34 | 03:03:13 |
-| ↳ Point voting | 00:09:27 | 00:09:26 |
-| ↳ Post-filter | 00:05:17 | 00:06:23 |
-| Metashape import and final LAS | 00:01:57 | 00:02:25 |
-| **Total wall time** | **00:45:28** | **03:27:35** |
-| Segmentation and voting per photo | 4.16 s | 25.02 s |
+| Export from Metashape | 00:00:00 | 00:00:00 |
+| Segmentation and voting | 00:33:03 | 03:19:29 |
+| Filtering and applying classes | 00:07:31 | 00:07:22 |
+| Import and LAS | 00:02:00 | 00:02:21 |
+| **Active processing total** | **00:42:36** | **03:29:14** |
 
-On this project, FlurSeg processed about **6.0× as many photos per second** during segmentation
-and voting. Its complete run took **22% of the SAM 3 time**. Segmentation includes image loading,
-mask generation, cache writes and mask preparation. Classification-stage totals also include
-worker setup and intermediate point-cloud output. The app estimates time from the image window
-or tile count and previous runs.
+Both runs reused the same Metashape export, which took **00:03:48** to create once.
+SAM 3 reused 8 image masks from its first start. The totals cover active processing and
+the successful imports. FlurSeg's filtering time includes the full-resolution pass applied
+from its saved classification. On this project, segmentation and voting took about
+**6.0× as long with SAM 3**.
 
-These runs used the updated inference paths. They were timed before the final Ground-to-Building
-roof filter correction. The measurements describe speed on this project. The two models have
-different class sets and the runs were not scored for class accuracy.
-[Recorded timings](docs/benchmarks/metashape-462-2026-11-27.json)
+The result views below use the recorded times and final LAS class counts. The displayed file
+paths are examples. [Recorded timings](docs/benchmarks/metashape-462-2026-11-28.json)
+
+<details>
+<summary>FlurSeg v1 result and workflow times</summary>
+
+![Completed FlurSeg run with the five steps and timings](docs/benchmarks/flurseg-291-images.png)
+
+</details>
+
+<details>
+<summary>SAM 3 result and workflow times</summary>
+
+![Completed SAM 3 run with the five steps and timings](docs/benchmarks/sam3-291-images.png)
+
+</details>
 
 ### FlurSeg resolution profiles
 
@@ -257,18 +265,18 @@ geometry before any GPU work.
 
 ## How it works
 
-1. **Prepare:** check the options and the selected model.
-2. **Export:** Metashape exports the dense cloud, camera calibrations, depth maps, transforms and
-   independent tie-point projection samples.
-3. **Segmentation and voting:** the geometry must pass validation before CUDA work. The model
-   segments each photo, visible points collect confidence-weighted votes from several photos, the
-   post-filter cleans up, and the labels are propagated to every original point.
-4. **Import:** Metashape imports a separate classified asset, checks the class counts and saves
-   the project. The worker assembles the final LAS 1.4 with the full codes in the project's CRS.
+1. **Preparation** checks the saved project, its point cloud, the selected model and the run settings.
+2. **Export from Metashape** collects the point cloud, camera geometry and depth maps when used.
+   Both models can reuse a verified export.
+3. **Segmentation and voting** checks the export geometry, classifies the photos and combines votes
+   from the photos where each point is visible.
+4. **Filtering and applying classes** cleans up the labels and applies them to the original points.
+   A final check at full resolution assigns confirmed roof points from terrain classes to Building.
+5. **Import and LAS** saves a separate classified point cloud in Metashape and writes a verified
+   LAS 1.4 in the project's coordinate system.
 
-Only step 3 depends on the model. An export can be reused by both models; nothing after it is.
-Switching model, weights or classes never reuses labels and never imports an older result.
-Details: [docs/method.md](docs/method.md).
+Projects with several chunks can alternate between steps 3 and 4. Image caches belong to a
+specific model and configuration. See the [method notes](docs/method.md) for details.
 
 ## The app
 
@@ -277,7 +285,7 @@ One local window replaces the two former windows. It is German by default, Engli
 
 | Page | Content |
 |---|---|
-| **Übersicht** (Overview) | project, model switch, summary, estimate, start and cancel; on the right the four steps with percent, times and storage; at the end the result with classes, shares and output path |
+| **Übersicht** (Overview) | project, model switch, summary, estimate, start and cancel; on the right the five steps with progress, elapsed times and storage; at the end the result with classes, shares and output path |
 | **Modelle** (Models) | both models with speed, classes, state, exact path, download link and command |
 | **Klassen** (Classes) | FlurSeg's fixed list; the editor for SAM 3 |
 | **Einstellungen** (Settings) | profile, options of the selected model, assists, filters, expert values, language |
@@ -288,8 +296,11 @@ One local window replaces the two former windows. It is German by default, Engli
   driver and picks the largest conservative prompt batch of 4, 8, 12 or 16.
 - Closing the window **before Start** cancels. A reload does not.
 - **During a run** a reload, sleep or closed window never cancels. Cancel with **Abbrechen**,
-  possible during preparation and classification, not during export and import. A cancelled run
-  imports nothing.
+  available during preparation, classification and filtering. Export and import run to completion.
+- Filtering and import show live elapsed times. The app estimates their remaining times from
+  completed local runs of the same project, model and classes with matching point counts.
+  Filter estimates also require matching filter settings and a log that times the filter
+  separately for every chunk.
 - The app listens on `127.0.0.1` only, on a random port, protected by a token of the session. It
   loads nothing from the internet, has no telemetry, loads no model and uses no VRAM.
 - Started without Metashape, it shows recent projects and lets you edit classes and check models:

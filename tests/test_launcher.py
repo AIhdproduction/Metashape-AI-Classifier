@@ -214,6 +214,14 @@ def test_full_run_with_each_model_in_one_project(simulation):
         seen.add(session)
         run = gui_progress.read_run(session)
         assert run.state == "done" and all(step.state == "done" for step in run.steps)
+        assert [step.key for step in run.steps] == [
+            "prepare",
+            "export",
+            "classify",
+            "filter",
+            "import",
+        ]
+        assert run.steps[3].seconds is not None
         assert run.result["label"] == model.asset_label
         assert run.result["point_count"] == source.point_count
         assert run.result["outputs"] == [str(output)]

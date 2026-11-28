@@ -202,13 +202,15 @@ def representative_attributes(
     include_rgb: bool = False,
     include_normals: bool = False,
 ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
-    """Read source classifications, RGB and normals in one LAS scan."""
-    indices = np.asarray(indices)
-    if len(indices) and np.any(np.diff(indices) < 0):
-        raise ValueError("Representative indices must be sorted")
-    classifications = np.empty(len(indices), dtype=np.uint8)
+    """Read source attributes in one LAS scan. None selects the full cloud."""
+    if indices is not None:
+        indices = np.asarray(indices)
+        if len(indices) and np.any(np.diff(indices) < 0):
+            raise ValueError("Representative indices must be sorted")
     offset = 0
     with laspy.open(source) as reader:
+        count = reader.header.point_count if indices is None else len(indices)
+        classifications = np.empty(count, dtype=np.uint8)
         available = set(reader.header.point_format.dimension_names)
         has_rgb = include_rgb and {"red", "green", "blue"}.issubset(available)
         normal_names = next(
@@ -224,16 +226,20 @@ def representative_attributes(
             ),
             None,
         )
-        colors = np.empty((len(indices), 3), dtype=np.uint16) if has_rgb else None
+        colors = np.empty((count, 3), dtype=np.uint16) if has_rgb else None
         normals = (
-            np.empty((len(indices), 3), dtype=np.float32)
+            np.empty((count, 3), dtype=np.float32)
             if include_normals and normal_names is not None
             else None
         )
         for block in reader.chunk_iterator(batch_size):
-            left, right = np.searchsorted(indices, [offset, offset + len(block)])
-            if left != right:
+            if indices is None:
+                left, right = offset, offset + len(block)
+                local = slice(None)
+            else:
+                left, right = np.searchsorted(indices, [offset, offset + len(block)])
                 local = indices[left:right] - offset
+            if left != right:
                 classifications[left:right] = np.asarray(block.classification)[local]
                 if colors is not None:
                     colors[left:right, 0] = np.asarray(block.red)[local]

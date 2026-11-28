@@ -252,6 +252,7 @@ def _execute(
 
         inputs = []
         for chunk in stage1["chunks"]:
+            LOG.info("Workflow progress: classify")
             result = process_chunk(
                 Path(chunk["directory"]),
                 settings,
@@ -266,6 +267,7 @@ def _execute(
             result["model_identity"] = model_identity
             result["classes_hash"] = json_hash(classes.model_dump())
             result["stage1_identity"] = identity
+            LOG.info("Workflow progress: verify")
             result["las_sha256"] = file_hash(Path(result["classified_las"]))
             atomic_json(Path(chunk["directory"]) / "stage2_result.json", result)
             inputs.append(result)

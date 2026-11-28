@@ -108,6 +108,7 @@ class Controller:
         self.options = self._options_of(session)
         self.launcher = launcher_process(self.data)
         self.history = {}
+        self._workflow_estimates: dict[str, float] = {}
         if session and not viewing:
             root, project = self.sessions_root, self.project
             self.history = {
@@ -185,6 +186,10 @@ class Controller:
             log = gui_progress.read_log(session)
             job = self.job or read_json(session / "job.json", {})
             self.run, self.log, self.job = run, log, job
+            if run.phase in ("filter", "import") and run.phase != before.phase:
+                self._workflow_estimates = gui_progress.historical_step_seconds(
+                    session, self.project
+                )
             changed = (before.state, before.phase, before.cancel_requested) != (
                 run.state,
                 run.phase,
@@ -304,6 +309,14 @@ class Controller:
             return self.options.estimate_from(rate, self.image_count, self.image_sizes)
         except (TypeError, ValueError, ArithmeticError):
             return None  # A field is empty or invalid at the moment; Start reports it.
+
+    def step_remaining_seconds(self) -> float | None:
+        expected = self._workflow_estimates.get(self.run.phase)
+        step = next((step for step in self.run.steps if step.state == "active"), None)
+        if expected is not None and step is not None and step.seconds is not None:
+            left = expected - step.seconds
+            return left if left >= 1 else None
+        return None
 
     def run_settings(self) -> Settings:
         try:

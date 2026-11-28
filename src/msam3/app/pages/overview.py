@@ -1,4 +1,4 @@
-"""Overview: workspace on the left, the four real steps of the workflow on the right."""
+"""Overview: workspace on the left, workflow and timings on the right."""
 
 import os
 from datetime import datetime
@@ -189,6 +189,17 @@ def _running(screen) -> None:
             images = view.images
             detail.set_text(t("running.keep_open"))
             remaining.set_text("")
+            if view.phase in ("filter", "import"):
+                if view.work_detail:
+                    detail.set_text(t(f"running.work.{view.work_detail}"))
+                step = next((step for step in view.steps if step.state == "active"), None)
+                if step is not None and step.seconds is not None:
+                    timing = t("running.step_elapsed", time=duration(step.seconds))
+                    left = controller.step_remaining_seconds()
+                    if left is not None:
+                        timing += " · " + t("running.step_remaining", time=duration(left))
+                    remaining.set_text(timing)
+                return
             if view.phase != "classify":
                 return
             if images.finishing:
@@ -352,6 +363,10 @@ def workflow_html(screen) -> str:
         if step.state == "active" and step.percent is not None:
             status = f"{status} · {step.percent} %"
             bar = f'<div class="mac-bar"><i style="width:{step.percent}%"></i></div>'
+        elif step.state == "active" and step.key in ("filter", "import"):
+            bar = '<div class="mac-bar is-indeterminate" aria-hidden="true"><i></i></div>'
+        elif step.state == "paused" and step.percent is not None:
+            status = f"{status} · {step.percent} %"
         elif step.state == "done":
             status = f"{status} · 100 %"
         parts.append(

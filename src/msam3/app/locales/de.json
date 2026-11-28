@@ -59,6 +59,7 @@
     "prepare": "nicht abgeschlossen",
     "export": "nicht abgeschlossen",
     "classify": "nicht abgeschlossen",
+    "filter": "nicht abgeschlossen",
     "import": "nicht abgeschlossen",
     "complete": "fertig",
     "cancelled": "abgebrochen",
@@ -127,6 +128,7 @@
     "title": "Projektablauf",
     "waiting": "Ausstehend",
     "active": "Läuft",
+    "paused": "Wartet auf nächsten Chunk",
     "done": "Fertig",
     "error": "Fehler",
     "cancelled": "Abgebrochen",
@@ -140,6 +142,7 @@
     "prepare": "Vorbereitung",
     "export": "Export aus Metashape",
     "classify": "Segmentierung und Voting",
+    "filter": "Filtern und Klassen anwenden",
     "import": "Import und LAS"
   },
   "running": {
@@ -147,13 +150,24 @@
     "prepare": "Einstellungen und Modell werden geprüft",
     "export": "Metashape exportiert Punktwolke und Kameras",
     "classify": "Die Kamerabilder werden klassifiziert",
-    "import": "Metashape importiert die klassifizierte Punktwolke",
+    "filter": "Die Punktwolke wird nachbearbeitet",
+    "import": "Import und LAS-Ausgabe laufen",
     "keep_open": "Bitte Metashape geöffnet lassen.",
     "loading": "Geometrie wird geprüft und das Modell geladen …",
     "first": "Das Modell arbeitet am ersten von {total} Bildern …",
-    "finishing": "Alle Bilder sind fertig. Nachfilter und LAS werden berechnet …",
+    "finishing": "Alle Kamerabilder sind verarbeitet.",
     "images": "Bild {done} von {total}: {name}",
-    "remaining": "Bilder noch ca. {time}"
+    "remaining": "Bilder noch ca. {time}",
+    "step_elapsed": "Seit {time}",
+    "step_remaining": "Noch ca. {time}",
+    "work": {
+      "filtering": "Die Punktklassen werden geprüft und gefiltert.",
+      "apply": "Die Klassen werden auf die gesamte Punktwolke übertragen.",
+      "write": "Die Zwischen-LAS-Datei wird geschrieben.",
+      "verify": "Die Klassendaten für den Import werden geprüft.",
+      "importing": "Metashape importiert die klassifizierte Punktwolke.",
+      "final_las": "Die fertige LAS-Datei wird erstellt und geprüft."
+    }
   },
   "cancel": {
     "requested": "Der Abbruch läuft bereits.",

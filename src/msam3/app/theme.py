@@ -220,6 +220,12 @@ body { font-family:Roboto, sans-serif; font-size:14px; }
 .mac-bar { height:3px; margin-top:7px; border-radius:2px; overflow:hidden;
   background:var(--line); }
 .mac-bar i { display:block; height:100%; background:var(--accent); }
+.mac-bar.is-indeterminate i { opacity:.45; }
+@media (prefers-reduced-motion:no-preference) {
+  .mac-bar.is-indeterminate i { width:34%; opacity:1; border-radius:2px;
+    animation:mac-work-progress 1s ease-in-out infinite alternate; }
+}
+@keyframes mac-work-progress { to { transform:translateX(194%); } }
 .mac-totals { margin-top:16px; padding-top:14px; border-top:1px solid var(--line); }
 .mac-total { display:flex; justify-content:space-between; gap:10px; padding:3px 0; font-size:12px;
   color:var(--muted); }

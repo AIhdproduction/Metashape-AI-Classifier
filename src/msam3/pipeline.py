@@ -14,7 +14,7 @@ from msam3.cache import LabelCache, atomic_json
 from msam3.camera_model import project_torch
 from msam3.config import Classes, Settings
 from msam3.pointcloud.las_io import write_classified
-from msam3.pointcloud.postprocess import apply_postprocess
+from msam3.pointcloud.postprocess import _repair_roof_surfaces, apply_postprocess
 from msam3.pointcloud.smoothing import smooth
 from msam3.pointcloud.spatial import (
     estimate_up,
@@ -32,6 +32,23 @@ from msam3.segmentation.mask_filter import interior_labels
 from msam3.validation import image_path, load_raw_image, read_package, validate_package
 
 LOG = logging.getLogger(__name__)
+
+
+def repair_dense_roofs(source, points, labels, transform, classes, config, batch_size, up):
+    """Review the delivered labels with the original point spacing and normals."""
+    _, _, normals = representative_attributes(source, None, batch_size, include_normals=True)
+    if normals is None:
+        return
+    normal_transform = transform[:3, :3].astype(np.float32)
+    for start in range(0, len(normals), batch_size):
+        block = normals[start : start + batch_size]
+        block[:] = block @ normal_transform
+        length = np.linalg.norm(block, axis=1)
+        valid = np.isfinite(length) & (length > 0)
+        block[valid] /= length[valid, None]
+        block[~valid] = 0
+    repairs = _repair_roof_surfaces(points, labels, normals, classes, config, batch_size, up)
+    LOG.info("Full-resolution roof filter reassigned %d points", sum(repairs.values()))
 
 
 def segmentation_identity(settings: Settings, classes: Classes) -> str:
@@ -320,10 +337,28 @@ def process_chunk(
     )
     postprocess_seconds = time.perf_counter() - postprocess_start
     output_start = time.perf_counter()
+    LOG.info("Workflow progress: apply")
     all_codes = propagate(
         cloud.points, points, result, directory / "all_codes.dat", settings.voting.batch_points
     )
+    dense_roof_seconds = 0.0
+    if settings.postprocess.enabled and settings.postprocess.building.enabled:
+        roof_start = time.perf_counter()
+        del normals, surface_normals
+        repair_dense_roofs(
+            directory / "dense.las",
+            cloud.points,
+            all_codes,
+            transform,
+            classes,
+            settings.postprocess,
+            settings.voting.batch_points,
+            up,
+        )
+        all_codes.flush()
+        dense_roof_seconds = time.perf_counter() - roof_start
     output = directory / "classified_internal.las"
+    LOG.info("Workflow progress: write")
     counts = write_classified(
         directory / "dense.las",
         output,
@@ -336,8 +371,8 @@ def process_chunk(
         "preparation": preparation,
         "segmentation": segmentation_seconds,
         "voting": voting_seconds,
-        "postprocess": postprocess_seconds,
-        "output": time.perf_counter() - output_start,
+        "postprocess": postprocess_seconds + dense_roof_seconds,
+        "output": time.perf_counter() - output_start - dense_roof_seconds,
         "stage2": time.perf_counter() - started,
     }
     report = write_report(

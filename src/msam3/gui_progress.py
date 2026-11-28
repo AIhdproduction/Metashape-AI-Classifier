@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import statistics
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -26,10 +27,13 @@ IMAGE_LINE = re.compile(
 )
 SKIPPED_LINE = re.compile(r" (?:image|camera) (?P<done>\d+)/(?P<total>\d+) \(.*\) skipped;")
 CACHED_LINE = re.compile(r" camera \d+/\d+ \(.*\) reused from cache$")
-PLAN_LINE = re.compile(r" Segmentation plan: \d+ chunks, (?P<total>\d+) cameras$")
-STEPS = ("prepare", "export", "classify", "import")
+PLAN_LINE = re.compile(r" Segmentation plan: (?P<chunks>\d+) chunks, (?P<total>\d+) cameras$")
+POINTS_LINE = re.compile(r" (\d+) original points -> (\d+) voting points$")
+WORK_LINE = re.compile(r" Workflow progress: (classify|apply|write|verify)$")
+FILTER_START = "all cameras processed; post-filter"
+STEPS = ("prepare", "export", "classify", "filter", "import")
 FINAL = ("complete", "cancelled", "error")
-CANCELLABLE = ("prepare", "classify")
+CANCELLABLE = ("prepare", "classify", "filter")
 LOG_FILES = (
     "ui.log",
     "prepare.log",
@@ -60,8 +64,7 @@ class ImageProgress:
 
     @property
     def percent(self) -> int | None:
-        # 100 is reserved for the finished step; the post-filter follows the last image.
-        return min(99, int(self.done / self.total * 100)) if self.total else None
+        return min(100, int(self.done / self.total * 100)) if self.total else None
 
     @property
     def remaining_seconds(self) -> float | None:
@@ -70,48 +73,118 @@ class ImageProgress:
         return max(0, self.total - self.done) * self.seconds_per_image
 
 
-def image_progress(path: Path) -> ImageProgress:
+def _log_lines(path: Path) -> list[str]:
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
-        return ImageProgress()
-    completed = []
+        return []
+
+
+def image_progress(path: Path) -> ImageProgress:
+    return _image_progress(_log_lines(path))
+
+
+def _image_progress(lines: list[str]) -> ImageProgress:
+    completed = [[]]
     planned = chunk_total = previous_total = last_done = 0
     finishing = False
     for line in lines:
         if plan := PLAN_LINE.search(line):
             planned = int(plan["total"])
             continue
-        if "all cameras processed" in line:
+        if line.endswith(" Workflow progress: classify"):
+            if last_done:
+                previous_total += chunk_total
+                chunk_total = last_done = 0
+                completed.append([])
+            finishing = False
+            continue
+        if FILTER_START in line:
             finishing = True
             continue
         event = IMAGE_LINE.match(line)
-        if event:
-            completed.append(event)
-        else:
-            event = SKIPPED_LINE.search(line)
-        if event:
-            done = int(event["done"])
+        skipped = None if event else SKIPPED_LINE.search(line)
+        record = event or skipped
+        if record:
+            done = int(record["done"])
             if done <= last_done:
                 previous_total += chunk_total  # The camera counter restarts with every chunk.
-            last_done, chunk_total = done, int(event["total"])
+                completed.append([])
+            last_done, chunk_total = done, int(record["total"])
             finishing = False
-    average = None
-    if len(completed) > 1:
-        first, last = (
-            datetime.strptime(event["time"], "%Y-%m-%d %H:%M:%S")
-            for event in (completed[0], completed[-1])
-        )
-        average = (last - first).total_seconds() / (len(completed) - 1)
+        if event:
+            completed[-1].append(event)
+    intervals, elapsed = 0, 0.0
+    for chunk in completed:
+        if len(chunk) > 1:
+            elapsed += _log_time(chunk[-1].string) - _log_time(chunk[0].string)
+            intervals += len(chunk) - 1
+    last_image = next((chunk[-1]["name"] for chunk in reversed(completed) if chunk), "")
     total = max(planned, previous_total + chunk_total)
     done = previous_total + last_done
     return ImageProgress(
         done,
         total,
-        completed[-1]["name"] if completed else "",
-        average,
+        last_image,
+        elapsed / intervals if intervals else None,
         finishing and done >= total,
     )
+
+
+def _log_time(line: str) -> float:
+    # The worker uses local logging timestamps with millisecond precision.
+    return datetime.fromisoformat(line.split(" INFO ", 1)[0].replace(",", ".")).timestamp()
+
+
+def _split_worker_timeline(timeline: list[dict], lines: list[str], images: ImageProgress):
+    """Insert the worker's actual chunk transitions between classify and import/error."""
+    index = next((i for i, item in enumerate(timeline) if item["phase"] == "classify"), None)
+    if index is None:
+        return timeline, ""
+    start = timeline[index]["at"]
+    end = timeline[index + 1]["at"] if index + 1 < len(timeline) else float("inf")
+    structured = any(line.endswith(" Workflow progress: classify") for line in lines)
+    detail = ""
+    events = []
+    for line in lines:
+        if FILTER_START in line:
+            if structured or images.finishing:
+                events.append((line, "filter"))
+        elif event := WORK_LINE.search(line):
+            events.append((line, event[1]))
+    if not structured:
+        # Older logs provide no reliable timestamps for resuming images after earlier chunks.
+        events = (
+            [event for event in events if event[1] == "filter"][-1:] if images.finishing else []
+        )
+    phase = "classify"
+    extra = []
+    last_at = start
+    for line, key in events:
+        try:
+            at = _log_time(line)
+        except ValueError:
+            continue
+        if at < last_at or at > end:
+            continue
+        if key in ("classify", "filter") and phase != key:
+            extra.append({"phase": key, "at": at})
+            last_at, phase = at, key
+            detail = "filtering" if key == "filter" else ""
+        elif phase == "filter" and key in ("apply", "write", "verify"):
+            detail = key
+    return timeline[: index + 1] + extra + timeline[index + 1 :], detail
+
+
+def _step_seconds(timeline, end: float | None) -> dict[str, float]:
+    """Sum every span of a step. A multi-chunk run can revisit a step."""
+    totals = {}
+    for index, entry in enumerate(timeline):
+        key = entry["phase"]
+        next_at = timeline[index + 1]["at"] if index + 1 < len(timeline) else end
+        if key in STEPS and next_at is not None:
+            totals[key] = totals.get(key, 0.0) + max(0.0, next_at - entry["at"])
+    return totals
 
 
 def duration(seconds: float) -> str:
@@ -140,6 +213,7 @@ class RunView:
     result: dict = field(default_factory=dict)
     # A verified worker that still runs although nobody waits for it.
     worker_running: bool = False
+    work_detail: str = ""
 
     @property
     def can_cancel(self) -> bool:
@@ -176,13 +250,26 @@ def read_run(session: Path, launcher_alive: bool = True, now: float | None = Non
     else:
         state, phase = "running", phase or "prepare"
 
+    lines = _log_lines(session / "stage2.log")
+    images = _image_progress(lines)
+    timeline, work_detail = _split_worker_timeline(timeline, lines, images)
     working = [entry["phase"] for entry in timeline if entry["phase"] in STEPS]
     current = working[-1] if working else "prepare"
+    if state == "running" and phase == "classify":
+        phase = current
+    if phase == "import":
+        work_detail = "final_las" if (session / "finalize.log").is_file() else "importing"
     reached = STEPS.index(current) if current in STEPS else 0
-    images = image_progress(session / "stage2.log")
+    times = _step_seconds(timeline, now if state == "running" else None)
     steps = []
     for index, key in enumerate(STEPS):
-        if state == "done" or index < reached:
+        if state == "done":
+            step_state = "done"
+        elif key == "classify" and current == "filter" and images.done < images.total:
+            step_state = "paused"
+        elif key == "filter" and current == "classify" and key in times:
+            step_state = "paused"
+        elif index < reached:
             step_state = "done"
         elif index > reached:
             step_state = "waiting"
@@ -190,18 +277,10 @@ def read_run(session: Path, launcher_alive: bool = True, now: float | None = Non
             step_state = "active"
         else:
             step_state = state if started else "waiting"
-        seconds = None
-        for position, entry in enumerate(timeline):
-            if entry["phase"] != key:
-                continue
-            if position + 1 < len(timeline):
-                seconds = timeline[position + 1]["at"] - entry["at"]
-            elif state == "running":
-                seconds = now - entry["at"]
         percent = 100 if step_state == "done" else None
-        if step_state != "done" and key == "classify" and index == reached:
+        if key == "classify" and step_state in ("active", "paused"):
             percent = images.percent
-        steps.append(Step(key, step_state, seconds, percent))
+        steps.append(Step(key, step_state, times.get(key), percent))
     total = None
     if timeline:
         if status.get("phase") in FINAL:
@@ -220,7 +299,53 @@ def read_run(session: Path, launcher_alive: bool = True, now: float | None = Non
         (session / "cancel_requested.json").is_file(),
         read_json(session / "finalize_done.json", {}) if state == "done" else {},
         state == "error" and worker_process(session) is not None,
+        work_detail=work_detail,
     )
+
+
+def _cloud_sizes(lines: list[str]) -> tuple[tuple[str, str], ...]:
+    """Use measured point counts only when every planned chunk has been read."""
+    plan = next((match for line in lines if (match := PLAN_LINE.search(line))), None)
+    sizes = tuple(match.groups() for line in lines if (match := POINTS_LINE.search(line)))
+    return sizes if plan is not None and len(sizes) == int(plan["chunks"]) else ()
+
+
+def historical_step_seconds(session: Path, project: str) -> dict[str, float]:
+    """Median wall times from completed runs of the same project, model and point counts."""
+    job = read_json(session / "job.json", {})
+    settings = job.get("settings")
+    sizes = _cloud_sizes(_log_lines(session / "stage2.log"))
+    if not project or not settings or not sizes:
+        return {}
+    model = settings.get("segmentation", {}).get("backend", "sam3")
+    filter_keys = ("ground_assist", "vegetation_assist", "smoothing", "postprocess")
+    samples = {"filter": [], "import": []}
+    for status_path in session.parent.glob("*/launcher_status.json"):
+        previous = status_path.parent
+        if previous == session or read_json(status_path, {}).get("phase") != "complete":
+            continue
+        if read_json(previous / "session.json", {}).get("project") != project:
+            continue
+        prior_job = read_json(previous / "job.json", {})
+        other = prior_job.get("settings")
+        if not other or other.get("segmentation", {}).get("backend", "sam3") != model:
+            continue
+        if prior_job.get("classes") != job.get("classes"):
+            continue
+        previous_lines = _log_lines(previous / "stage2.log")
+        if _cloud_sizes(previous_lines) != sizes:
+            continue
+        run = read_run(previous, launcher_alive=False)
+        filter_is_timed = len(sizes) == 1 or any(
+            line.endswith(" Workflow progress: classify") for line in previous_lines
+        )
+        filter_matches = filter_is_timed and all(
+            settings.get(k) == other.get(k) for k in filter_keys
+        )
+        for step in run.steps:
+            if step.seconds and (step.key == "import" or (step.key == "filter" and filter_matches)):
+                samples[step.key].append(step.seconds)
+    return {key: statistics.median(values) for key, values in samples.items() if values}
 
 
 def read_log(session: Path, lines: int = 5000) -> str:

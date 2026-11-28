@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -235,7 +236,8 @@ def test_progress_counts_skips_and_several_chunks(tmp_path):
     path.write_text("\n".join(lines), encoding="utf-8")
     progress = gui_progress.image_progress(path)
     assert (progress.done, progress.total, progress.finishing) == (9, 9, True)
-    assert progress.percent == 99
+    assert progress.percent == 100
+    assert progress.seconds_per_image == 2
 
 
 def history_run(root, name, backend, seconds, settings=None, cached=False, project=None):
@@ -295,7 +297,7 @@ def test_run_states_and_times(tmp_path):
 
     status(3)
     run = gui_progress.read_run(session, now=135)
-    assert [step.state for step in run.steps] == ["done", "done", "active", "waiting"]
+    assert [step.state for step in run.steps] == ["done", "done", "active", "waiting", "waiting"]
     assert [step.seconds for step in run.steps[:3]] == [10, 10, 15]
     assert run.total_seconds == 35 and run.can_cancel
     status(4)
@@ -304,6 +306,131 @@ def test_run_states_and_times(tmp_path):
     status(5)
     run = gui_progress.read_run(session, launcher_alive=False)
     assert run.state == "done" and run.total_seconds == 40
+
+
+def timed_log(at, message):
+    stamp = datetime.fromtimestamp(at).strftime("%Y-%m-%d %H:%M:%S,%f")[:-3]
+    return f"{stamp} INFO {message}"
+
+
+def write_timeline(session, phases):
+    (session / "options.json").write_text("{}", encoding="utf-8")
+    data = {"phase": phases[-1][0], "timeline": [{"phase": p, "at": t} for p, t in phases]}
+    (session / "launcher_status.json").write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_filter_uses_the_last_camera_timestamp_from_an_older_log(tmp_path):
+    session = make_session(tmp_path)
+    start = 1_795_815_000.0
+    write_timeline(session, [("prepare", start - 20), ("export", start - 10), ("classify", start)])
+    log = session / "stage2.log"
+    log.write_text(
+        "\n".join(
+            [
+                timed_log(start + 5, "Segmentation plan: 1 chunks, 2 cameras"),
+                timed_log(start + 10, "Chunk A: camera 1/2 (a) complete"),
+                timed_log(start + 15.25, "Chunk A: camera 2/2 (b) complete"),
+                timed_log(start + 15.25, "Chunk A: all cameras processed; post-filter follows"),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    run = gui_progress.read_run(session, now=start + 35.25)
+    assert run.phase == "filter" and run.can_cancel
+    assert run.work_detail == "filtering"
+    assert run.steps[2] == gui_progress.Step("classify", "done", 15.25, 100)
+    assert run.steps[3] == gui_progress.Step("filter", "active", 20)
+    assert run.steps[4].state == "waiting"
+
+
+def test_multichunk_filter_and_image_clocks_pause_between_chunks(tmp_path):
+    session = make_session(tmp_path)
+    start = 1_795_815_000
+    log = session / "stage2.log"
+    phases = [("classify", start)]
+    write_timeline(session, phases)
+    entries = [
+        (1, "Segmentation plan: 2 chunks, 4 cameras"),
+        (1, "Workflow progress: classify"),
+        (4, "Chunk A: camera 1/2 (a) complete"),
+        (7, "Chunk A: camera 2/2 (b) complete"),
+        (7, "Chunk A: all cameras processed; post-filter follows"),
+        (9, "Workflow progress: apply"),
+    ]
+
+    def update():
+        log.write_text(
+            "\n".join(timed_log(start + t, line) for t, line in entries), encoding="utf-8"
+        )
+
+    update()
+    run = gui_progress.read_run(session, now=start + 10)
+    assert run.phase == "filter" and run.work_detail == "apply"
+    assert run.steps[2] == gui_progress.Step("classify", "paused", 7, 50)
+    assert run.steps[3] == gui_progress.Step("filter", "active", 3)
+    entries.append((12, "Workflow progress: classify"))
+    update()
+    run = gui_progress.read_run(session, now=start + 14)
+    assert run.phase == "classify"
+    assert run.steps[2].seconds == 9 and run.steps[2].percent == 50
+    assert run.steps[3] == gui_progress.Step("filter", "paused", 5)
+    entries += [
+        (15, "Chunk B: camera 1/2 (c) complete"),
+        (17, "Chunk B: camera 2/2 (d) complete"),
+        (17, "Chunk B: all cameras processed; post-filter follows"),
+        (18, "Workflow progress: write"),
+        (20, "Workflow progress: verify"),
+    ]
+    update()
+    run = gui_progress.read_run(session, now=start + 21)
+    assert run.phase == "filter" and run.work_detail == "verify"
+    assert run.images.seconds_per_image == 2.5
+    assert run.steps[2] == gui_progress.Step("classify", "done", 12, 100)
+    assert run.steps[3] == gui_progress.Step("filter", "active", 9)
+    write_timeline(session, [*phases, ("import", start + 24)])
+    (session / "finalize.log").touch()
+    run = gui_progress.read_run(session, now=start + 26)
+    assert run.phase == "import" and run.work_detail == "final_las"
+    assert run.steps[3] == gui_progress.Step("filter", "done", 12, 100)
+    assert run.steps[4] == gui_progress.Step("import", "active", 2)
+    assert not run.can_cancel
+
+
+def test_step_estimate_uses_only_comparable_completed_runs(tmp_path):
+    start = 1_795_815_000
+    project = "D:/Jobs/Site.psx"
+
+    def session(name, *, model="flurseg", points=100, smooth=True, site=project, complete=True):
+        path = make_session(tmp_path, name, project=site)
+        settings = {"segmentation": {"backend": model}, "smoothing": {"enabled": smooth}}
+        (path / "job.json").write_text(json.dumps({"settings": settings}), encoding="utf-8")
+        (path / "stage2.log").write_text(
+            "\n".join(
+                [
+                    timed_log(start + 1, "Segmentation plan: 1 chunks, 1 cameras"),
+                    timed_log(start + 2, f"Chunk A: {points} original points -> 50 voting points"),
+                    timed_log(start + 5, "Chunk A: camera 1/1 (a) complete"),
+                    timed_log(start + 5, "Chunk A: all cameras processed; post-filter follows"),
+                ]
+            ),
+            encoding="utf-8",
+        )
+        phases = [("classify", start)]
+        if complete:
+            phases += [("import", start + 20), ("complete", start + 30)]
+        write_timeline(path, phases)
+        return path
+
+    current = session("current", complete=False)
+    session("different_model", model="sam3")
+    session("different_cloud", points=150)
+    session("different_site", site="D:/Jobs/Other.psx")
+    session("unfinished", complete=False)
+    assert gui_progress.historical_step_seconds(current, project) == {}
+    session("different_filter", smooth=False)
+    assert gui_progress.historical_step_seconds(current, project) == {"import": 10}
+    session("same")
+    assert gui_progress.historical_step_seconds(current, project) == {"filter": 15, "import": 10}
 
 
 def test_cancel_only_during_prepare_and_classification(tmp_path):
@@ -654,7 +781,11 @@ def test_every_used_text_key_exists():
     used |= {f"step.{key}" for key in gui_progress.STEPS}
     used |= {f"running.{key}" for key in gui_progress.STEPS}
     used |= {f"recent.{key}" for key in (*gui_progress.STEPS, *gui_progress.FINAL, "open")}
-    used |= {f"flow.{key}" for key in ("waiting", "active", "done", "error", "cancelled")}
+    used |= {f"flow.{key}" for key in ("waiting", "active", "paused", "done", "error", "cancelled")}
+    used |= {
+        f"running.work.{key}"
+        for key in ("filtering", "apply", "write", "verify", "importing", "final_las")
+    }
     used |= {f"nav.{key}" for key in ("overview", "models", "classes", "settings", "log")}
     used |= {f"profile.{key}" for key in (*gui_options.PROFILE_NAMES, "custom")}
     used |= {f"class_error.{key}" for key in user_classes.UserClassError.MESSAGES}

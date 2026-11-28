@@ -5,6 +5,8 @@ from collections import Counter
 from pathlib import Path
 
 import numpy as np
+from scipy.ndimage import binary_closing, binary_fill_holes, distance_transform_edt
+from scipy.ndimage import label as label_regions
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
@@ -365,8 +367,29 @@ def _surface_support(points, normals, support, rule, up):
             yield kind, ids, radius
 
 
+def _support_surrounds(angles, valid):
+    """A point is inside its support when no half of the plane is empty."""
+    count = valid.sum(axis=1)
+    around = np.sort(np.where(valid, angles, np.pi * 3), axis=1)
+    last = np.take_along_axis(around, np.maximum(count - 1, 0)[:, None], axis=1)[:, 0]
+    wrap = around[:, 0] + 2 * np.pi - last
+    consecutive = np.arange(around.shape[1] - 1) < (count - 1)[:, None]
+    gap = np.max(np.where(consecutive, np.diff(around, axis=1), 0), axis=1)
+    return np.maximum(gap, wrap) < np.pi - np.deg2rad(5)
+
+
 def _plane_review(
-    points, normals, candidates, strict, support_ids, radius, rule, batch_size, *, roof_up=None
+    points,
+    normals,
+    candidates,
+    strict,
+    support_ids,
+    radius,
+    rule,
+    batch_size,
+    *,
+    roof_up=None,
+    roof_groups=None,
 ):
     """Return (accepted, residual) for candidates tested against one support surface."""
     accepted = np.zeros(len(candidates), dtype=bool)
@@ -409,6 +432,9 @@ def _plane_review(
                 np.einsum("bki,bi->bk", normals[support_ids[safe]], candidate_normals)
             )
             valid &= (normal_offsets <= 2 * rule.max_plane_offset_m) & (normal_agreement >= 0.8)
+            if roof_groups is not None:
+                candidate_groups, support_groups = roof_groups
+                valid &= support_groups[safe] == candidate_groups[start:stop][positions, None]
             count = valid.sum(axis=1)
         weights = valid[:, :, None]
         count_safe = np.maximum(count, 1)
@@ -428,14 +454,7 @@ def _plane_review(
             good &= count >= rule.min_support_neighbors
             good &= np.abs(plane_normal @ roof_up) >= rule.normal_vertical_boundary
             good &= eigenvalues[:, 0] <= rule.max_plane_offset_m**2
-            # A point beyond a roof edge sees all support in one half of the plane.
-            # Sort the support angles to check that no half of the plane is empty.
-            around = np.sort(np.where(valid, angles, np.pi * 3), axis=1)
-            last = np.take_along_axis(around, (count_safe - 1)[:, None], axis=1)[:, 0]
-            wrap = around[:, 0] + 2 * np.pi - last
-            consecutive = np.arange(around.shape[1] - 1) < (count - 1)[:, None]
-            gap = np.max(np.where(consecutive, np.diff(around, axis=1), 0), axis=1)
-            good &= np.maximum(gap, wrap) < np.pi - np.deg2rad(5)
+            good &= _support_surrounds(angles, valid)
             good &= (residual <= rule.max_plane_offset_m) & (alignment >= rule.min_normal_alignment)
         else:
             sectors = np.floor((angles + np.pi) * 4 / np.pi).astype(np.int64) % 8
@@ -456,64 +475,257 @@ def _plane_review(
     return accepted, residuals
 
 
-def _repair_roof_ground(points, labels, normals, classes, config, batch_size, up=None):
-    """Relabel Ground only inside a measured roof plane above surrounding terrain."""
-    rule = config.building
-    if not rule.enabled or normals is None:
-        return 0
-    codes = _available_codes(classes, [rule.ground_class, rule.building_class])
-    if len(codes) != 2:
-        return 0
-    ground, building = codes[rule.ground_class], codes[rule.building_class]
-    candidates = np.flatnonzero(labels == ground)
-    support = np.flatnonzero(labels == building)
-    if not len(candidates) or not len(support):
-        return 0
-    up = np.asarray([0, 0, 1] if up is None else up, dtype=np.float32)
-    min_vertical = float(np.cos(np.deg2rad(rule.max_roof_slope_degrees)))
-    candidates = candidates[np.abs(normals[candidates] @ up) >= min_vertical]
-    support = support[np.abs(normals[support] @ up) >= min_vertical]
-    plane = GeometryReviewRule(
-        neighbors=48,
-        min_support_neighbors=rule.min_building_neighbors,
-        normal_vertical_boundary=min_vertical,
-        max_plane_offset_m=0.16,
-        min_normal_alignment=0.85,
-        horizontal_radius_m=rule.horizontal_radius_m,
-        support_voxel_m=0.25,
-    )
-    support = _thin_support(points, support, plane.support_voxel_m)
-    if not len(candidates) or len(support) < plane.min_support_neighbors:
-        return 0
-    matches, _ = _plane_review(
-        points,
-        normals,
-        candidates,
-        np.zeros(len(candidates), dtype=bool),
-        support,
-        plane.horizontal_radius_m,
-        plane,
-        batch_size,
-        roof_up=up,
-    )
-    candidates = candidates[matches]
-    if not len(candidates):
-        return 0
+ROOF_DEM_CLASSES = ("road", "sidewalk", "paved_surface", "curb", "utility_cover", "road_marking")
+ROOF_OUTLINE_CELL_M = 0.5
+MAX_ROOF_OUTLINE_CELLS = 4_000_000
+ROOF_EDGE_RADIUS_M = 6.0
+ROOF_EDGE_VOXEL_M = 0.12
+ROOF_EDGE_LINK_M = 0.24
+ROOF_PATCH_RADIUS_M = 3.0
 
-    # A lower reference must come from several distinct terrain cells. A building wall
-    # alone, or a single low point, is not evidence that a nearby Ground point is a roof.
-    terrain_names = [rule.ground_class, "road", "sidewalk", "paved_surface"]
-    terrain_codes = set(_available_codes(classes, terrain_names).values()) - {building}
-    terrain = np.flatnonzero(np.isin(labels, list(terrain_codes)))
-    rotation = level_rotation(up).T.astype(np.float32)
-    nodes = _cell_percentile_nodes(points[terrain] @ rotation, 2.0, 0.1, 4)
-    if len(nodes) < 3:
-        return 0
+
+def _roof_outline(roof):
+    """Close small breaks in an observed roof outline and fill its enclosed gaps."""
+    cells = np.floor(roof[:, :2] / ROOF_OUTLINE_CELL_M).astype(np.int64)
+    padding = int(np.ceil(ROOF_EDGE_RADIUS_M / ROOF_OUTLINE_CELL_M)) + 2
+    origin = cells.min(axis=0) - padding
+    cells -= origin
+    shape = cells.max(axis=0) + padding + 1
+    if int(shape[0]) * int(shape[1]) > MAX_ROOF_OUTLINE_CELLS:
+        return None
+    seen = np.zeros(tuple(shape), dtype=bool)
+    seen[cells[:, 0], cells[:, 1]] = True
+    closed = seen | binary_closing(seen)
+    groups, _ = label_regions(closed)
+    holes = binary_fill_holes(closed) & ~closed
+    if np.any(holes):
+        nearest = distance_transform_edt(~closed, return_distances=False, return_indices=True)
+        groups[holes] = groups[tuple(nearest[:, holes])]
+    return origin, groups
+
+
+def _roof_groups(level_xy, outline, nearby=None):
+    if outline is None:
+        return np.ones(len(level_xy), dtype=np.int32)
+    origin, groups = outline
+    keys = np.floor(level_xy / ROOF_OUTLINE_CELL_M).astype(np.int64) - origin
+    in_grid = np.all((keys >= 0) & (keys < groups.shape), axis=1)
+    x, y = keys[in_grid].T
+    membership = np.zeros(len(level_xy), dtype=np.int32)
+    membership[in_grid] = (groups if nearby is None else nearby)[x, y]
+    return membership
+
+
+def _verify_roof_planes(
+    points, candidates, roof, roof_normals, rotation, rule, batch_size, groups, *, cover_height=0.22
+):
+    """Compare candidate heights to measured observations of a single roof face."""
+    anchors = _thin_support(roof, np.arange(len(roof)), 0.65)
+    if len(anchors) < max(8, rule.min_building_neighbors):
+        return np.zeros(len(candidates), dtype=bool)
+    roof, roof_normals = roof[anchors], roof_normals[anchors]
+    radius = rule.roof_gap_radius_m if groups is not None else ROOF_EDGE_RADIUS_M
+    # Open edges need nearby evidence in three dimensions. This avoids reviewing
+    # points at street level simply because they lie near a tall building in XY.
+    dimensions = 2 if groups is not None else 3
+    tree = cKDTree(roof[:, :dimensions])
+    matched = np.zeros(len(candidates), dtype=bool)
+    batch_size = min(batch_size, 8_000)
+    for start in range(0, len(candidates), batch_size):
+        ids = candidates[start : start + batch_size]
+        level = points[ids] @ rotation
+        distance, indices = tree.query(
+            level[:, :dimensions],
+            k=min(96 if groups is not None else 64, len(roof)),
+            distance_upper_bound=radius,
+            workers=-1,
+        )
+        valid = np.isfinite(distance) & (distance >= 0.05)
+        safe = np.minimum(indices, len(roof) - 1)
+        if groups is not None:
+            candidate_groups, support_groups = groups
+            valid &= (
+                support_groups[anchors[safe]] == candidate_groups[start : start + len(ids), None]
+            )
+        delta = roof[safe] - level[:, None, :]
+        normals = roof_normals[safe]
+        # Measured elevations on flat roofs avoid extrapolating slightly tilted
+        # point normals across a large patch.
+        height = delta[:, :, 2]
+        flat = valid & (normals[:, :, 2] >= 0.86) & (height <= 0.22) & (height >= -cover_height)
+        # The candidate's normal can be noisy on roof edges or on small rooftop details.
+        # Compare it to the measured roof height using each anchor's own normal.
+        height_error = np.abs(np.einsum("bki,bki->bk", delta, normals) / normals[:, :, 2])
+        valid &= height_error <= (0.24 if groups is not None else 0.18)
+        votes = (normals * valid[:, :, None]).sum(axis=1)
+        length = np.maximum(np.linalg.norm(votes, axis=1), 1e-6)
+        valid &= np.einsum("bki,bi->bk", normals, votes) >= 0.92 * length[:, None]
+        tilted_support = valid.sum(axis=1) >= rule.min_building_neighbors
+        flat_support = flat.sum(axis=1) >= rule.min_building_neighbors
+        if groups is not None:
+            angles = np.arctan2(delta[:, :, 1], delta[:, :, 0])
+            tilted_support &= _support_surrounds(angles, valid)
+            flat_support &= _support_surrounds(angles, flat)
+        matched[start : start + len(ids)] = tilted_support | flat_support
+    return matched
+
+
+def _verify_flat_roof_edge(level, flat_seeds, min_neighbors, batch_size, radius=ROOF_EDGE_RADIUS_M):
+    """Compare to nearby flat anchors without mixing distinct roof levels."""
+    anchors = _thin_support(flat_seeds, np.arange(len(flat_seeds)), 0.65)
+    matched = np.zeros(len(level), dtype=bool)
+    if len(anchors) < min_neighbors:
+        return matched
+    flat_seeds = flat_seeds[anchors]
+    scale = np.array([1.0, 1.0, 16.0], dtype=np.float32)
+    tree = cKDTree(flat_seeds * scale)
+    for start in range(0, len(level), batch_size):
+        query = level[start : start + batch_size]
+        distance, indices = tree.query(
+            query * scale,
+            k=min(32, len(flat_seeds)),
+            distance_upper_bound=radius,
+            workers=-1,
+        )
+        safe = np.minimum(indices, len(flat_seeds) - 1)
+        heights = flat_seeds[safe, 2]
+        valid = np.isfinite(distance) & (np.abs(heights - query[:, 2, None]) <= 0.22)
+        matched[start : start + len(query)] = valid.sum(axis=1) >= min_neighbors
+    return matched
+
+
+def _extend_roof_edges(
+    points, candidates, roof, roof_normals, seeds, flat_seeds, rotation, rule, outline, batch_size
+):
+    """Find open gaps physically connected to the original, measured roof surface."""
+    near = distance_transform_edt(outline[1] == 0) <= ROOF_EDGE_RADIUS_M / ROOF_OUTLINE_CELL_M
+    nearby = np.zeros(len(candidates), dtype=bool)
+    for start in range(0, len(candidates), batch_size):
+        ids = candidates[start : start + batch_size]
+        nearby[start : start + len(ids)] = _roof_groups(
+            points[ids] @ rotation[:, :2], outline, near
+        )
+    candidates = candidates[nearby]
+    if not len(candidates):
+        return candidates
+
+    # Group the dense cloud into small voxels for the surface connectivity check.
+    level = points[candidates] @ rotation
+    keys = np.floor(level / ROOF_EDGE_VOXEL_M).astype(np.int64)
+    keys -= keys.min(axis=0)
+    packed = np.ravel_multi_index(keys.T, tuple(keys.max(axis=0) + 1))
+    _, first, inverse = np.unique(packed, return_index=True, return_inverse=True)
+    del keys, packed
+    reps = candidates[first]
+    matching = _verify_roof_planes(
+        points, reps, roof, roof_normals, rotation, rule, batch_size, None
+    )
+    unresolved = np.flatnonzero(~matching)
+    matching[unresolved] = _verify_flat_roof_edge(
+        level[first[unresolved]], flat_seeds, rule.min_building_neighbors, min(batch_size, 8_000)
+    )
+    if not np.any(matching):
+        return candidates[:0]
+
+    surface = level[first[matching]]
+    del level
+    # A low shoulder or adjacent terrace may fit the roof height. Require a
+    # chain of actual points to a Building observation, across no open space.
+    seed_distances, _ = cKDTree(seeds).query(
+        surface, distance_upper_bound=ROOF_EDGE_LINK_M, workers=-1
+    )
+    seeded = np.isfinite(seed_distances)
+    if not np.any(seeded):
+        return candidates[:0]
+    pairs = cKDTree(surface).query_pairs(ROOF_EDGE_LINK_M, output_type="ndarray")
+    graph = coo_matrix(
+        (np.ones(len(pairs), dtype=bool), (pairs[:, 0], pairs[:, 1])),
+        shape=(len(surface), len(surface)),
+    ).tocsr()
+    _, components = connected_components(graph, directed=False)
+    matching[matching] = np.isin(components, np.unique(components[seeded]))
+    return candidates[matching[inverse]]
+
+
+def _finish_roof_patches(points, normals, candidates, repaired, roof, rotation, rule, batch_size):
+    """Use one set of verified repairs to close nearby gaps on the same roof face."""
+    normals_up = np.abs(normals[repaired] @ rotation[:, 2])
+    repaired = repaired[normals_up >= np.cos(np.deg2rad(rule.max_roof_slope_degrees))]
+    repaired = _thin_support(points, repaired, 0.25)
+    if len(repaired) < rule.min_building_neighbors:
+        return candidates[:0]
+
+    patch = points[repaired] @ rotation
+    observed = points[roof] @ rotation
+    support = np.concatenate((observed, patch))
+    outline = _roof_outline(support)
+    if outline is None:
+        return candidates[:0]
+    origin, regions = outline
+    patch_cells = np.floor(patch[:, :2] / ROOF_OUTLINE_CELL_M).astype(np.int64) - origin
+    patch_seen = np.zeros_like(regions, dtype=bool)
+    patch_seen[tuple(patch_cells.T)] = True
+    near_patch = distance_transform_edt(~patch_seen) <= ROOF_PATCH_RADIUS_M / ROOF_OUTLINE_CELL_M
+    patch_tree = cKDTree(patch)
+    original_tree = cKDTree(observed)
+    support_groups = _roof_groups(support[:, :2], outline)
+    support_normals = normals[np.concatenate((roof, repaired))] @ rotation
+    support_normals[support_normals[:, 2] < 0] *= -1
+    selected, memberships = [], []
+    for start in range(0, len(candidates), batch_size):
+        ids = candidates[start : start + batch_size]
+        level = points[ids] @ rotation
+        group = _roof_groups(level[:, :2], outline)
+        in_patch = (group != 0) & (_roof_groups(level[:, :2], outline, near_patch) > 0)
+        level = level[in_patch]
+        # The nearby patch is sampled on a 25 cm grid.
+        near, _ = patch_tree.query(
+            level, distance_upper_bound=ROOF_PATCH_RADIUS_M + 0.25, workers=-1
+        )
+        original, _ = original_tree.query(
+            level, distance_upper_bound=ROOF_EDGE_RADIUS_M, workers=-1
+        )
+        keep = np.isfinite(near) & np.isfinite(original)
+        if np.any(keep):
+            selected.append(ids[in_patch][keep])
+            memberships.append(group[in_patch][keep])
+    if not selected:
+        return candidates[:0]
+    selected = np.concatenate(selected)
+    memberships = np.concatenate(memberships)
+    matches = _verify_roof_planes(
+        points,
+        selected,
+        support,
+        support_normals,
+        rotation,
+        rule,
+        batch_size,
+        (memberships, support_groups),
+        cover_height=0.55,
+    )
+    # Vegetation can split a flat roof into separate groups. Across such a
+    # break, require close repaired geometry and confirm the same height.
+    unresolved = np.flatnonzero(~matches)
+    level = points[selected[unresolved]] @ rotation
+    distance, _ = patch_tree.query(level, distance_upper_bound=1.25, workers=-1)
+    adjacent = np.isfinite(distance)
+    flat = support_normals[:, 2] >= 0.9
+    matches[unresolved[adjacent]] = _verify_flat_roof_edge(
+        level[adjacent],
+        support[flat],
+        rule.min_building_neighbors,
+        min(batch_size, 8000),
+        radius=4.0,
+    )
+    return selected[matches]
+
+
+def _elevated_roof_points(points, candidates, rotation, nodes, rule, batch_size, edge_start):
+    """Require separation from independently measured terrain."""
     node_tree = cKDTree(nodes[:, :2])
-    changed = 0
-    geometry_batch = min(batch_size, 20_000)
-    for start in range(0, len(candidates), geometry_batch):
-        selected = candidates[start : start + geometry_batch]
+    for start in range(0, len(candidates), batch_size):
+        selected = candidates[start : start + batch_size]
         level = points[selected] @ rotation
         distance, nearest = node_tree.query(
             level[:, :2],
@@ -522,10 +734,163 @@ def _repair_roof_ground(points, labels, normals, classes, config, batch_size, up
             workers=-1,
         )
         heights = nodes[np.minimum(nearest, len(nodes) - 1), 2]
-        lower = np.isfinite(distance) & (level[:, 2, None] - heights >= rule.min_vertical_drop_m)
-        accepted = selected[lower.sum(axis=1) >= 3]
-        labels[accepted] = building
-        changed += len(accepted)
+        is_edge = (start + np.arange(len(selected))) >= edge_start
+        difference = level[:, 2, None] - heights
+        valid = np.isfinite(distance)
+        lower = valid & (difference >= rule.min_vertical_drop_m)
+        # A pit can provide several very low cells to a point on the edge of a
+        # road. Compare with the wider surroundings as well as the nearest nodes.
+        outside = valid & (distance >= min(4.0, rule.terrain_radius_m / 3))
+        outside_count = outside.sum(axis=1)
+        drop = np.maximum(np.where(is_edge, 2.5, 1.5), rule.min_vertical_drop_m)
+        exposed = (outside & (difference >= drop[:, None])).sum(axis=1)
+        well_above = (outside & (difference >= max(4.5, rule.min_vertical_drop_m))).sum(axis=1)
+        surroundings = (exposed >= 0.85 * outside_count) | (well_above >= 0.25 * outside_count)
+        yield selected[(lower.sum(axis=1) >= 3) & (outside_count >= 3) & surroundings]
+
+
+def _repair_roof_surfaces(points, labels, normals, classes, config, batch_size, up=None):
+    """Change only DEM input classes that land inside a supported, elevated roof face."""
+    rule = config.building
+    if not rule.enabled or normals is None:
+        return Counter()
+    available = _available_codes(
+        classes, [rule.ground_class, rule.building_class, *ROOF_DEM_CLASSES]
+    )
+    building = available.get(rule.building_class)
+    source_codes = {code for name, code in available.items() if name != rule.building_class}
+    if building is None or not source_codes:
+        return Counter()
+    candidates = np.flatnonzero(np.isin(labels, list(source_codes)))
+    source_candidates = candidates
+    support = np.flatnonzero(labels == building)
+    if not len(candidates) or not len(support):
+        return Counter()
+    up = np.asarray([0, 0, 1] if up is None else up, dtype=np.float32)
+    min_vertical = float(np.cos(np.deg2rad(rule.max_roof_slope_degrees)))
+    roof_points = support[np.abs(normals[support] @ up) >= min_vertical]
+    support = _thin_support(points, roof_points, 0.25)
+    if len(support) < rule.min_building_neighbors:
+        return Counter()
+    rotation = level_rotation(up).T.astype(np.float32)
+    roof = points[support] @ rotation
+    outline = _roof_outline(roof)
+    geometry_batch = min(batch_size, 20_000)
+    groups = np.empty(len(candidates), dtype=np.int32)
+    for start in range(0, len(candidates), geometry_batch):
+        ids = candidates[start : start + geometry_batch]
+        groups[start : start + len(ids)] = _roof_groups(points[ids] @ rotation[:, :2], outline)
+    inside = np.flatnonzero(groups != 0)
+    enclosed = candidates[inside]
+    support_groups = _roof_groups(roof[:, :2], outline)
+
+    plane = GeometryReviewRule(
+        neighbors=48,
+        min_support_neighbors=rule.min_building_neighbors,
+        normal_vertical_boundary=min_vertical,
+        max_plane_offset_m=0.16,
+        min_normal_alignment=0.85,
+        horizontal_radius_m=rule.horizontal_radius_m,
+    )
+    plausible_normals = inside[np.abs(normals[enclosed] @ up) >= min_vertical]
+    local, _ = _plane_review(
+        points,
+        normals,
+        candidates[plausible_normals],
+        np.zeros(len(plausible_normals), dtype=bool),
+        support,
+        plane.horizontal_radius_m,
+        plane,
+        batch_size,
+        roof_up=up,
+        roof_groups=(groups[plausible_normals], support_groups),
+    )
+    matched = np.zeros(len(candidates), dtype=bool)
+    matched[plausible_normals[local]] = True
+    edge = np.empty(0, dtype=np.int64)
+    if outline is not None and not np.all(matched):
+        unresolved = inside[~matched[inside]]
+        roof_normals = normals[support] @ rotation
+        roof_normals *= np.where(roof_normals[:, 2] < 0, -1, 1)[:, None]
+        matched[unresolved] = _verify_roof_planes(
+            points,
+            candidates[unresolved],
+            roof,
+            roof_normals,
+            rotation,
+            rule,
+            batch_size,
+            (groups[unresolved], support_groups),
+        )
+        edge_seeds = _thin_support(points, roof_points, ROOF_EDGE_VOXEL_M)
+        seed_level = points[edge_seeds] @ rotation
+        is_flat = np.abs(normals[edge_seeds] @ up) >= 0.9
+        edge = _extend_roof_edges(
+            points,
+            candidates,
+            roof,
+            roof_normals,
+            seed_level,
+            seed_level[is_flat],
+            rotation,
+            rule,
+            outline,
+            geometry_batch,
+        )
+    enclosed = candidates[matched]
+    candidates = np.concatenate((enclosed, np.setdiff1d(edge, enclosed, assume_unique=True)))
+    if not len(candidates):
+        return Counter()
+
+    # Independent lower terrain from several nearby cells confirms an elevated roof.
+    # Small surface details (such as markings, curbs and covers) do not define that terrain.
+    terrain_names = [rule.ground_class, "road", "sidewalk", "paved_surface"]
+    terrain_codes = set(_available_codes(classes, terrain_names).values()) - {building}
+    terrain = np.flatnonzero(np.isin(labels, list(terrain_codes)))
+    if not len(terrain):
+        return Counter()
+    level = points[terrain] @ rotation
+    node_ids = _cell_percentile_ids(level, 2.0, 0.1, 4)
+    nodes = level[node_ids].astype(np.float64)
+    node_labels = terrain[node_ids]
+    del level
+    if len(nodes) < 3:
+        return Counter()
+    accepted = np.concatenate(
+        list(
+            _elevated_roof_points(
+                points, candidates, rotation, nodes, rule, geometry_batch, len(enclosed)
+            )
+        )
+    )
+    if not len(accepted):
+        return Counter()
+    changed = Counter()
+    codes, counts = np.unique(labels[accepted], return_counts=True)
+    changed.update(dict(zip(codes.tolist(), counts.tolist(), strict=True)))
+    labels[accepted] = building
+
+    gaps = _finish_roof_patches(
+        points,
+        normals,
+        source_candidates[labels[source_candidates] != building],
+        accepted,
+        support,
+        rotation,
+        rule,
+        geometry_batch,
+    )
+    # A verified roof can itself have been sampled as terrain. Drop those
+    # exact samples, retaining all independently measured lower reference points.
+    remaining_nodes = nodes[labels[node_labels] != building]
+    if not len(gaps) or len(remaining_nodes) < 3:
+        return changed
+    for sealed in _elevated_roof_points(
+        points, gaps, rotation, remaining_nodes, rule, geometry_batch, len(gaps)
+    ):
+        codes, counts = np.unique(labels[sealed], return_counts=True)
+        changed.update(dict(zip(codes.tolist(), counts.tolist(), strict=True)))
+        labels[sealed] = building
     return changed
 
 
@@ -980,8 +1345,8 @@ def _repair_road_surface(points, labels, classes, config, batch_size, road_code)
     return repaired
 
 
-def _cell_percentile_nodes(level, cell, percentile, min_points):
-    """One terrain node per grid cell: the point at a low height percentile of that cell."""
+def _cell_percentile_ids(level, cell, percentile, min_points):
+    """Choose one measured point at a low height percentile of each populated cell."""
     cells = np.floor(level[:, :2] / cell).astype(np.int64)
     cells -= cells.min(axis=0)
     key = cells[:, 0] * (int(cells[:, 1].max()) + 1) + cells[:, 1]
@@ -992,7 +1357,11 @@ def _cell_percentile_nodes(level, cell, percentile, min_points):
     starts = np.r_[0, np.flatnonzero(np.diff(sorted_key)) + 1]
     counts = np.diff(np.r_[starts, len(sorted_key)])
     chosen = order[starts + np.floor(percentile * (counts - 1)).astype(np.int64)]
-    return level[chosen[counts >= min_points]].astype(np.float64)
+    return chosen[counts >= min_points]
+
+
+def _cell_percentile_nodes(level, cell, percentile, min_points):
+    return level[_cell_percentile_ids(level, cell, percentile, min_points)].astype(np.float64)
 
 
 def _node_planes(nodes, neighbours, radius, exclude_self):
@@ -1211,7 +1580,10 @@ def apply_postprocess(
     )
     # Run after the terrain pass, which can give low vegetation a new Ground label.
     dtm_ground = _restore_dtm_ground(points, labels, classes, config, batch_size, up)
-    roof_changes = _repair_roof_ground(points, labels, normals, classes, config, batch_size, up)
+    roof_changes = _repair_roof_surfaces(points, labels, normals, classes, config, batch_size, up)
+    ground_code = _available_codes(classes, [config.building.ground_class]).get(
+        config.building.ground_class
+    )
     output = Path(directory) / config.output_subdir
     output.mkdir(parents=True, exist_ok=True)
     atomic_json(
@@ -1226,7 +1598,8 @@ def apply_postprocess(
             "holes_filled": dict(sorted(filled.items())),
             "unknown_edges_filled": dict(sorted(unknown_edges.items())),
             "planar_unknown_edges_filled": dict(sorted(planar_edges.items())),
-            "roof_ground_to_building": roof_changes,
+            "roof_ground_to_building": roof_changes.get(ground_code, 0),
+            "roof_surface_to_building": dict(sorted(roof_changes.items())),
             "color_vegetation_to_ground": bare_ground,
             "other_to_building": other_buildings,
             "geometry_reclassified": geometry_changes,

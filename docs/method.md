@@ -1,5 +1,19 @@
 # Method, API verification and operational constraints
 
+## Project workflow
+
+| App step | What happens |
+|---|---|
+| Preparation | Check that the project has a finished point cloud and that the selected model can run. |
+| Export from Metashape | Save the points, camera geometry and validation samples. A saved export can serve both models. |
+| Segmentation and voting | Verify the projection, segment the images and combine votes for visible points. |
+| Filtering and applying classes | Clean up the labels, transfer them to the original points and check roof surfaces again at full resolution. |
+| Import and LAS | Import a separate point-cloud asset, verify class counts and write the final LAS 1.4 and class legend. |
+
+The app times each step from the run logs. The classification counter reaches 100% when the
+photos finish. Filtering and import each show their elapsed time and estimate the remaining
+time when a matching completed run is available.
+
 ## Sources and scope
 
 - [Metashape Python Reference 2.2.2](https://www.agisoft.com/pdf/metashape_python_api_2_2_2.pdf).
@@ -195,11 +209,22 @@ codes to every original point, preserving source point order and attributes in s
 After voting, the enabled `postprocess` configuration applies an NPI-style neighbourhood filter
 to the representative cloud. Per-class rules remove low-confidence isolated points and fill only
 small, low-confidence holes surrounded by a sufficient share of one class. The road rule rejects
-local planes steeper than 40 degrees before filling road holes. The last step reclassifies Ground
-inside a flat or pitched roof plane as Building. It requires nearby Building points on the same
-face to surround the candidate, an agreeing surface normal, and lower terrain in several nearby
-cells. It reads the existing Building labels for a single pass and uses the true vertical. A report
-is written below each chunk as
+local planes steeper than 40 degrees before filling road holes. The last step reclassifies the
+classes used for a terrain DEM on supported roofs: ground, road, sidewalk or paved surface, curb,
+utility cover and road marking. It groups roof surfaces from existing Building observations in
+the horizontal plane of the true vertical. It fills enclosed gaps in their outlines and checks
+each candidate against surrounding observations on one roof face and lower terrain in several
+nearby cells. Small gaps use a local plane fit. Wider gaps use the measured height on flat roofs
+and the measured surface normals on sloped faces. A gap that reaches the roof edge requires a
+continuous chain of measured points to an original Building observation within the local search
+radius. One follow-up check uses confirmed repairs to close gaps left on the same roof face, for
+example between strips of vegetation. Its search stays close to both the repaired and original
+roof observations. Confirmed roof samples are excluded from the terrain reference for this
+follow-up. A comparison with the wider terrain helps distinguish roofs from roads next to an
+excavation. Open roof edges require more height separation. Vegetation is preserved.
+The roof check is repeated at the original point spacing after label propagation and before
+writing the LAS so narrow gaps missed by the representative cloud can also be closed.
+A report is written below each chunk as
 `post_sam_filter/postprocess_report.json` before labels are propagated back to the full cloud.
 
 ### Ground from a terrain model
