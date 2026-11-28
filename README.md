@@ -17,6 +17,7 @@ requires prior written permission from **AIhdproduction**. See [Licences](#licen
 [German summary / deutsche Zusammenfassung](docs/licensing.de.md).
 
 Contents: [Quick start](#quick-start) ·
+[Build a terrain DEM](#how-to-build-a-terrain-dem-in-agisoft-metashape) ·
 [Update](#update-an-existing-installation) ·
 [Choose a model](#choose-a-model) ·
 [FlurSeg download](#download-flurseg) ·
@@ -51,6 +52,29 @@ Contents: [Quick start](#quick-start) ·
    (Start classification).
 5. Keep Metashape open until it reports completion. It does not respond during the run; watch
    the app window for progress and use it to cancel.
+
+## How to build a terrain DEM in Agisoft Metashape
+
+Use the classified point cloud to build a digital terrain model (DTM) with bare ground and
+paved surfaces.
+
+1. Classify a finished point cloud using the [quick start](#quick-start) in a georeferenced or
+   scaled `.psx` project. Once the import is complete, make **FlurSeg classified** or
+   **SAM3 classified** the active cloud in the chunk.
+2. Open **Workflow → Build DEM**. Set **Source data** to **Point cloud** and select only the
+   classes for your model under **Point classes**. Metashape may show custom LAS codes as
+   **User Defined (number)**.
+
+   | Model | Point classes to select |
+   |---|---|
+   | FlurSeg | Ground (2), paved surfaces including roads and sidewalks (71), curbs (74), utility covers and drain grates (75), road markings (82) |
+   | SAM 3 | Ground (2), Road Surface (11), sidewalks (73), curbs (74), utility covers and drain grates (75), road markings (82) |
+
+3. Set **Interpolation** to **Enabled** and build the DEM. Inspect the former building
+   footprints and the surrounding terrain. Where roofs blocked the ground, elevations are
+   estimated from surrounding points. Check those areas before using the DEM for measurements.
+
+[Agisoft guide to point cloud classification and DTM generation](https://agisoft.freshdesk.com/support/solutions/articles/31000148866-point-cloud-classification)
 
 ## Update an existing installation
 
@@ -354,9 +378,11 @@ construction machinery with SAM 3.
 | construction_machinery | 67 | excavator, loader, bulldozer |
 | sidewalk | 73 | pedestrian sidewalk, paved footway |
 | curb | 74 | kerb, edge stone |
+| utility_cover | 75 | manhole cover, utility cover, drain grate |
 | construction_material | 76 | container, construction material |
 | fence | 77 | fence, barrier, railing, gate |
 | traffic_sign | 81 | road sign, signpost |
+| road_marking | 82 | painted road line, zebra crossing |
 | utility_pole | 84 | pole, streetlight, lamp post |
 | vehicle | 91 | car, van, truck |
 | scaffolding | 110 | construction scaffold |
