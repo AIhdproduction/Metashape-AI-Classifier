@@ -144,19 +144,13 @@ from its saved classification. On this project, segmentation and voting took abo
 The result views below use the recorded times and final LAS class counts. The displayed file
 paths are examples. [Recorded timings](docs/benchmarks/metashape-462-2026-11-28.json)
 
-<details>
-<summary>FlurSeg v1 result and workflow times</summary>
+#### FlurSeg v1
 
 ![Completed FlurSeg run with the five steps and timings](docs/benchmarks/flurseg-291-images.png)
 
-</details>
-
-<details>
-<summary>SAM 3 result and workflow times</summary>
+#### SAM 3
 
 ![Completed SAM 3 run with the five steps and timings](docs/benchmarks/sam3-291-images.png)
-
-</details>
 
 ### FlurSeg resolution profiles
 
