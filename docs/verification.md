@@ -4,11 +4,9 @@ This record distinguishes executed checks from what was not tested.
 
 ## Metashape comparison and roof filter, 28 November 2026
 
-FlurSeg and SAM 3 each saved a classified point cloud of 74,913,474 points in Metashape
-Professional 2.3.1. The final LAS files retained the recorded class codes. The checked
-northwest roof contained zero points from the selected terrain DEM classes in both results.
-The FlurSeg full-resolution correction preserved class labels in five sampled areas covering
-roads, kerbs and the excavation.
+FlurSeg and SAM 3 both completed the workflow in Metashape Professional 2.3.1.
+The final LAS files passed the class-code checks. The roof correction passed the targeted
+terrain DEM check and preserved class labels in the sampled ground areas.
 
 The [timing record](benchmarks/metashape-462-2026-11-28.json) gives the measured duration of
 each step. The software passed all 334 tests and Ruff checks.

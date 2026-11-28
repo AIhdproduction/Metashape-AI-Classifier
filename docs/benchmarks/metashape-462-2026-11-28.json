@@ -1,14 +1,6 @@
 {
   "date": "2026-11-28",
-  "timezone": "Europe/Zurich",
   "hardware": "NVIDIA GeForce RTX 4090",
-  "photos": 462,
-  "photo_size_pixels": [
-    5280,
-    3956
-  ],
-  "point_count": 74913474,
-  "voting_point_count": 60829352,
   "shared_metashape_export_seconds": 228,
   "timing_scope": "Active processing. The shared export and time spent troubleshooting are outside the totals. FlurSeg includes the full-resolution pass run from its saved classifications and the successful final import.",
   "runs": {
@@ -20,10 +12,7 @@
         "filter": 451,
         "import": 120
       },
-      "active_seconds": 2556,
-      "fresh_photos": 462,
-      "cached_photos": 0,
-      "final_dem_class_points_on_checked_roof": 0
+      "active_seconds": 2556
     },
     "sam3": {
       "steps_seconds": {
@@ -33,10 +22,7 @@
         "filter": 442,
         "import": 141
       },
-      "active_seconds": 12554,
-      "fresh_photos": 454,
-      "cached_photos": 8,
-      "final_dem_class_points_on_checked_roof": 0
+      "active_seconds": 12554
     }
   }
 }

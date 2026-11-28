@@ -122,9 +122,9 @@ does not have, or when accuracy on small objects matters more than time.
 
 ### Latest Metashape run comparison (28 November 2026)
 
-Both models classified **462 photos** (5280 × 3956) and **74,913,474 points** on an
-**NVIDIA RTX 4090**. FlurSeg ran at 4,000 pixels with FP16 and batches of four windows.
-SAM 3 ran at 75% image scale with BF16 and batches of eight prompts.
+Both models processed the same workload on an **NVIDIA RTX 4090**. FlurSeg ran with the
+balanced profile, FP16 and batches of four windows. SAM 3 ran at 75% image scale with BF16
+and batches of eight prompts.
 
 | Step | FlurSeg v1 | SAM 3 |
 |---|---:|---:|
@@ -136,13 +136,12 @@ SAM 3 ran at 75% image scale with BF16 and batches of eight prompts.
 | **Active processing total** | **00:42:36** | **03:29:14** |
 
 Both runs reused the same Metashape export, which took **00:03:48** to create once.
-SAM 3 reused 8 image masks from its first start. The totals cover active processing and
+SAM 3 reused cached masks from its first start. The totals cover active processing and
 the successful imports. FlurSeg's filtering time includes the full-resolution pass applied
 from its saved classification. On this project, segmentation and voting took about
 **6.0× as long with SAM 3**.
 
-The result views below use the recorded times and final LAS class counts. The displayed file
-paths are examples. [Recorded timings](docs/benchmarks/metashape-462-2026-11-28.json)
+The benchmark views below show the recorded workflow times. [Recorded timings](docs/benchmarks/metashape-462-2026-11-28.json)
 
 #### FlurSeg v1
 

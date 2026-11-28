@@ -1,14 +1,6 @@
 {
   "date": "2026-11-27",
-  "timezone": "Europe/Zurich",
   "hardware": "NVIDIA GeForce RTX 4090",
-  "photos": 462,
-  "photo_size_pixels": [
-    5280,
-    3956
-  ],
-  "point_count": 74913474,
-  "voting_point_count": 60829352,
   "scope": "Fresh full Metashape runs with updated inference, before the final roof-filter correction.",
   "runs": {
     "flurseg": {
@@ -22,8 +14,6 @@
       },
       "model_class_count": 11,
       "sam_prompt_count": 0,
-      "fresh_photos": 462,
-      "cached_photos": 0,
       "launcher_seconds": {
         "prepare": 2.189,
         "export": 228.327,
@@ -53,8 +43,6 @@
       },
       "model_class_count": 18,
       "sam_prompt_count": 78,
-      "fresh_photos": 462,
-      "cached_photos": 0,
       "launcher_seconds": {
         "prepare": 2.163,
         "export": 225.865,
